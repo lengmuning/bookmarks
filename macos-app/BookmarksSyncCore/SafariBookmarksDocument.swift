@@ -304,6 +304,11 @@ public struct SafariBookmarksDocument {
 /// replaces the existing item (no duplicate) and syncs everything pending.
 /// The item is never synced to the other browsers.
 public enum ICloudTrigger {
-    public static let url = "https://github.com/lengmuning/bookmarks#safari-bookmarks-sync"
+    public static let url = "https://bookmarks.ethtest.net/#icloud-sync"
+    public static let legacyURL = "https://github.com/lengmuning/bookmarks#safari-bookmarks-sync"
     public static let title = "Safari Bookmarks Sync"
+
+    public static func isTriggerURL(_ url: String) -> Bool {
+        url == Self.url || url == legacyURL
+    }
 }

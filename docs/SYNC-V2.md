@@ -202,13 +202,18 @@ top-level `Sync` has `CloudKitMigrationState` (iCloud bookmarks on).
   another device's change starts a sync; nothing outside Safari can ask the
   agent directly. So the app makes Safari save a change: it sends Safari's
   `add reading list item` Apple Event (Automation permission) for
-  `https://github.com/lengmuning/bookmarks#safari-bookmarks-sync`. When the
+  `https://bookmarks.ethtest.net/#icloud-sync`, wrapped in a temporary window
+  that is closed right away (`saving no`) so Safari's Reading List sidebar is
+  not left expanded on the user's windows or saved session. When the
   item exists Safari replaces it (a Delete and an Add, no duplicate); Safari
   saves such a change after about 10 seconds and the agent uploads everything
-  pending. The item is left out of every snapshot.
+  pending. The item is left out of every snapshot (any earlier trigger item is
+  removed once while Safari is closed).
 - **Upload in the background.** About a minute after a sync that leaves the
   app's entries pending (another sync restarts the wait), and 5 seconds after
-  the user starts Safari, the app nudges Safari, then checks the plist every
+  the user starts Safari (deferred while Safari is the active foreground app
+  until the user switches away or quits, unless "Upload Now" was clicked), the
+  app nudges Safari, then checks the plist every
   5 seconds and nudges again every 30 seconds until `Sync.Changes` is empty,
   for up to 2 minutes. If Safari is not running and "Upload to iCloud in the
   background" is on (the default), the app opens it hidden first and quits it

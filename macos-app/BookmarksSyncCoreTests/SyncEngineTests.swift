@@ -348,13 +348,22 @@ final class SyncEngineTests: XCTestCase {
         var root = Fixture.root()
         var children = root["Children"] as! [[String: Any]]
         var readingList = children[3]
-        readingList["Children"] = (readingList["Children"] as! [[String: Any]]) + [Fixture.leaf(ICloudTrigger.title, ICloudTrigger.url)]
+        readingList["Children"] = (readingList["Children"] as! [[String: Any]]) + [
+            Fixture.leaf(ICloudTrigger.title, ICloudTrigger.url),
+            Fixture.leaf(ICloudTrigger.title, ICloudTrigger.legacyURL),
+        ]
         children[3] = readingList
         root["Children"] = children
-        file = FakeFile(Fixture.data(root))
+        file = FakeFile(Fixture.data(Fixture.iCloudRoot(root)))
         _ = try await makeEngine().sync()
         XCTAssertEqual(api.snapshots[0].bookmarks.count, 6)
         XCTAssertFalse(api.snapshots[0].bookmarks.contains { $0.url == ICloudTrigger.url })
+        XCTAssertFalse(api.snapshots[0].bookmarks.contains { $0.url == ICloudTrigger.legacyURL })
+        let remaining = try urlsInFile()
+        XCTAssertTrue(remaining.contains(ICloudTrigger.url))
+        XCTAssertFalse(remaining.contains(ICloudTrigger.legacyURL), "legacy trigger URL is removed from Safari")
+        let state = await makeEngine().currentState()
+        XCTAssertTrue(state.iCloudUploadPending, "legacy trigger removal is queued for iCloud delete")
     }
 
     func testWaitsWhileSafariHoldsTheBookmarksLock() async throws {

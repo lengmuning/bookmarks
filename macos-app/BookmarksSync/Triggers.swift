@@ -109,11 +109,22 @@ final class ICloudUploader {
     private var running = false
     private var failures = 0
     private var notBefore: Date?
+    private var waitingForSafariInactive = false
+    private var waitingOpenSafari = false
+    private var workspaceTokens: [NSObjectProtocol] = []
 
     init(file: SecurityScopedBookmarksFile, changed: @escaping () -> Void, finished: @escaping (_ uploaded: Bool) -> Void) {
         self.file = file
         self.changed = changed
         self.finished = finished
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didDeactivateApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            workspaceTokens.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                guard app?.bundleIdentifier == SafariMonitor.bundleIdentifier else { return }
+                MainActor.assumeIsolated { self?.safariBecameInactive() }
+            })
+        }
     }
 
     /// Starts an attempt after `delay` (later after failed attempts), replacing
@@ -126,7 +137,7 @@ final class ICloudUploader {
         scheduled = Task { [weak self] in
             if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
             guard !Task.isCancelled else { return }
-            await self?.run(openSafari: openSafari)
+            await self?.run(openSafari: openSafari, allowActiveSafari: false)
         }
     }
 
@@ -141,26 +152,60 @@ final class ICloudUploader {
     func uploadNow() {
         guard !running else { return }
         resetRetries()
+        waitingForSafariInactive = false
+        waitingOpenSafari = false
         status = .idle
-        schedule(after: 0, openSafari: true)
+        scheduled?.cancel()
+        scheduled = Task { [weak self] in
+            await self?.run(openSafari: true, allowActiveSafari: true)
+        }
     }
 
     func cancel() {
         scheduled?.cancel()
         scheduled = nil
+        waitingForSafariInactive = false
+        waitingOpenSafari = false
         if !running { status = .idle }
     }
 
-    private func run(openSafari: Bool) async {
+    private func safariBecameInactive() {
+        guard waitingForSafariInactive, !running else { return }
+        let open = waitingOpenSafari
+        waitingForSafariInactive = false
+        waitingOpenSafari = false
+        schedule(after: 1, openSafari: open)
+    }
+
+    private enum AttemptOutcome {
+        case uploaded
+        case deferred
+        case notAllowed
+        case failed
+    }
+
+    private func run(openSafari: Bool, allowActiveSafari: Bool) async {
         guard let pending = await pendingChanges() else { return }
         guard pending > 0 else {
             // Uploaded meanwhile (Safari or another device saved a change).
+            waitingForSafariInactive = false
+            waitingOpenSafari = false
             status = .idle
             changed()
             finished(true)
             return
         }
         var safari = Self.runningSafari()
+        // Do not disturb a foreground Safari window unless the user clicked Upload Now;
+        // nudge as soon as the user switches away from or quits Safari.
+        if let safari, safari.isActive, !allowActiveSafari {
+            waitingForSafariInactive = true
+            waitingOpenSafari = waitingOpenSafari || openSafari
+            return
+        }
+        waitingForSafariInactive = false
+        waitingOpenSafari = false
+
         let mayOpen = openSafari && status != .notAllowed && failures < Self.maxFailuresOpeningSafari
         guard safari != nil || mayOpen else { return }
         running = true
@@ -187,29 +232,55 @@ final class ICloudUploader {
                 try? await Task.sleep(for: .seconds(Self.launchDelay))
             }
         }
-        var result = Status.failed
-        if let safari { result = await nudgeUntilUploaded(safari) }
+        var outcome = AttemptOutcome.failed
+        if let safari {
+            outcome = await nudgeUntilUploaded(
+                safari,
+                keepHidden: opened != nil && !usedByUser,
+                allowActiveSafari: allowActiveSafari
+            )
+        }
         if let opened, !usedByUser { await quit(opened) }
 
         running = false
-        status = result
-        if result == .idle {
+        switch outcome {
+        case .uploaded:
+            status = .idle
             resetRetries()
-        } else {
+            changed()
+            finished(true)
+        case .deferred:
+            waitingForSafariInactive = true
+            waitingOpenSafari = openSafari
+            status = .idle
+            changed()
+        case .notAllowed:
+            status = .notAllowed
             notBefore = Date().addingTimeInterval(Self.retryDelays[min(failures, Self.retryDelays.count - 1)])
             failures += 1
+            changed()
+            finished(false)
+        case .failed:
+            status = .failed
+            notBefore = Date().addingTimeInterval(Self.retryDelays[min(failures, Self.retryDelays.count - 1)])
+            failures += 1
+            changed()
+            finished(false)
         }
-        changed()
-        finished(result == .idle)
     }
 
     /// Nudges Safari until the plist has no pending change entries left.
-    private func nudgeUntilUploaded(_ safari: NSRunningApplication) async -> Status {
+    private func nudgeUntilUploaded(
+        _ safari: NSRunningApplication,
+        keepHidden: Bool,
+        allowActiveSafari: Bool
+    ) async -> AttemptOutcome {
         let deadline = Date().addingTimeInterval(Self.timeout)
         while Date() < deadline, !safari.isTerminated {
+            if safari.isActive, !allowActiveSafari { return .deferred }
             switch await SafariScript.addTrigger(to: safari.processIdentifier) {
             case .sent:
-                break
+                if keepHidden, !safari.isActive, !safari.isTerminated { safari.hide() }
             case .notAllowed:
                 return .notAllowed
             case let .failed(message):
@@ -218,7 +289,7 @@ final class ICloudUploader {
             let next = min(Date().addingTimeInterval(Self.nudgeInterval), deadline)
             while Date() < next {
                 try? await Task.sleep(for: .seconds(Self.pollInterval))
-                if await pendingChanges() == 0 { return .idle }
+                if await pendingChanges() == 0 { return .uploaded }
             }
         }
         return .failed
@@ -270,27 +341,122 @@ enum SafariScript {
     }
 
     /// Adds `ICloudTrigger` to the Reading List of the Safari process `pid`.
-    /// Safari replaces the item if it is already there.
+    /// Safari's `add reading list item` command always expands the Reading List
+    /// sidebar on the front window, so we open a temporary untitled document
+    /// first and close that temporary window right after (`saving no`), leaving
+    /// the user's windows and saved session without an open sidebar.
     static func addTrigger(to pid: pid_t) async -> Result {
         await Task.detached {
-            let event = NSAppleEventDescriptor(
-                eventClass: code("sfri"),
-                eventID: code("arli"),
-                targetDescriptor: NSAppleEventDescriptor(processIdentifier: pid),
-                returnID: -1, // kAutoGenerateReturnID
-                transactionID: 0 // kAnyTransactionID
-            )
+            let target = NSAppleEventDescriptor(processIdentifier: pid)
+            let beforeWindowID = frontWindowID(target: target)
+
+            let tempWindowID: Int32?
+            switch createDocument(target: target) {
+            case .sent:
+                let currentID = frontWindowID(target: target)
+                tempWindowID = (currentID != beforeWindowID) ? currentID : nil
+            case .notAllowed:
+                return .notAllowed
+            case .failed:
+                tempWindowID = nil
+            }
+            defer {
+                if let tempWindowID {
+                    closeWindow(id: tempWindowID, target: target)
+                }
+            }
+
+            let event = appleEvent(eventClass: "sfri", eventID: "arli", target: target)
             event.setParam(NSAppleEventDescriptor(string: ICloudTrigger.url), forKeyword: code("----"))
             event.setParam(NSAppleEventDescriptor(string: ICloudTrigger.title), forKeyword: code("rlit"))
-            do {
-                _ = try event.sendEvent(options: [.waitForReply, .canInteract], timeout: 60)
-                return .sent
-            } catch {
-                // -1743: the user has not allowed this app to control Safari.
-                if (error as NSError).code == -1743 { return .notAllowed }
-                return .failed(error.localizedDescription)
-            }
+            return send(event)
         }.value
+    }
+
+    private static func createDocument(target: NSAppleEventDescriptor) -> Result {
+        let event = appleEvent(eventClass: "core", eventID: "crel", target: target)
+        event.setParam(NSAppleEventDescriptor(typeCode: code("docu")), forKeyword: code("kocl"))
+        return send(event)
+    }
+
+    private static func frontWindowID(target: NSAppleEventDescriptor) -> Int32? {
+        guard
+            let window1 = objectSpecifier(
+                desiredClass: "cwin",
+                container: .null(),
+                keyForm: "indx",
+                keyData: NSAppleEventDescriptor(int32: 1)
+            ),
+            let propID = objectSpecifier(
+                desiredClass: "prop",
+                container: window1,
+                keyForm: "prop",
+                keyData: NSAppleEventDescriptor(typeCode: code("ID  "))
+            )
+        else { return nil }
+
+        let event = appleEvent(eventClass: "core", eventID: "getd", target: target)
+        event.setParam(propID, forKeyword: code("----"))
+        guard
+            let reply = try? event.sendEvent(options: [.waitForReply, .canInteract], timeout: 15),
+            (reply.paramDescriptor(forKeyword: code("errn"))?.int32Value ?? 0) == 0,
+            let value = reply.paramDescriptor(forKeyword: code("----"))?.int32Value
+        else { return nil }
+        return value
+    }
+
+    private static func closeWindow(id: Int32, target: NSAppleEventDescriptor) {
+        guard
+            let windowSpec = objectSpecifier(
+                desiredClass: "cwin",
+                container: .null(),
+                keyForm: "ID  ",
+                keyData: NSAppleEventDescriptor(int32: id)
+            )
+        else { return }
+        let event = appleEvent(eventClass: "core", eventID: "clos", target: target)
+        event.setParam(windowSpec, forKeyword: code("----"))
+        event.setParam(NSAppleEventDescriptor(enumCode: code("no  ")), forKeyword: code("savo"))
+        _ = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: 15)
+    }
+
+    private static func send(_ event: NSAppleEventDescriptor) -> Result {
+        do {
+            let reply = try event.sendEvent(options: [.waitForReply, .canInteract], timeout: 60)
+            if let err = reply.paramDescriptor(forKeyword: code("errn"))?.int32Value, err != 0 {
+                if err == -1743 { return .notAllowed }
+                return .failed("Apple Event error \(err)")
+            }
+            return .sent
+        } catch {
+            // -1743: the user has not allowed this app to control Safari.
+            if (error as NSError).code == -1743 { return .notAllowed }
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    private static func appleEvent(eventClass: String, eventID: String, target: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+        NSAppleEventDescriptor(
+            eventClass: code(eventClass),
+            eventID: code(eventID),
+            targetDescriptor: target,
+            returnID: -1, // kAutoGenerateReturnID
+            transactionID: 0 // kAnyTransactionID
+        )
+    }
+
+    private static func objectSpecifier(
+        desiredClass: String,
+        container: NSAppleEventDescriptor,
+        keyForm: String,
+        keyData: NSAppleEventDescriptor
+    ) -> NSAppleEventDescriptor? {
+        let record = NSAppleEventDescriptor.record()
+        record.setDescriptor(NSAppleEventDescriptor(typeCode: code(desiredClass)), forKeyword: code("want"))
+        record.setDescriptor(container, forKeyword: code("from"))
+        record.setDescriptor(NSAppleEventDescriptor(enumCode: code(keyForm)), forKeyword: code("form"))
+        record.setDescriptor(keyData, forKeyword: code("seld"))
+        return record.coerce(toDescriptorType: code("obj "))
     }
 
     private static func code(_ text: String) -> FourCharCode {

@@ -104,7 +104,8 @@ public actor SyncEngine {
         var outcome = SyncOutcome()
         let (data, modified) = try file.read()
         let document = try SafariBookmarksDocument(data: data)
-        let items = document.items().filter { $0.url != ICloudTrigger.url }
+        let allItems = document.items()
+        let items = allItems.filter { !ICloudTrigger.isTriggerURL($0.url) }
         let present = Set(items.map(\.url))
         if document.pendingChangeCount == 0 { state.iCloudUploadPending = false }
 
@@ -152,11 +153,13 @@ public actor SyncEngine {
             unsynced = probe.registerUnsyncedItems()
             if unsynced == 0 { state.registeredUnsyncedItems = true }
         }
-        guard !toImport.isEmpty || !toRemove.isEmpty || unsynced > 0 else { return outcome }
+        let hasLegacyTrigger = !safariRunning && allItems.contains { $0.url == ICloudTrigger.legacyURL }
+        guard !toImport.isEmpty || !toRemove.isEmpty || unsynced > 0 || hasLegacyTrigger else { return outcome }
 
         var updated = document
         let added = updated.add(toImport, now: now())
         let removed = updated.remove(toRemove, canonical: canonical)
+        let removedLegacy = hasLegacyTrigger ? updated.remove([ICloudTrigger.legacyURL], canonical: { $0 }) : []
         let registered = unsynced > 0 ? updated.registerUnsyncedItems() : 0
         let newData = try updated.data()
         _ = try file.backup(data)
@@ -164,7 +167,7 @@ public actor SyncEngine {
             outcome.safariBusy = true
             return outcome
         }
-        try verifyWrite(added: added, removed: removed, canonical: canonical, original: data)
+        try verifyWrite(added: added, removed: removed, legacyRemoved: removedLegacy, canonical: canonical, original: data)
 
         if updated.pendingChangeCount > document.pendingChangeCount { state.iCloudUploadPending = true }
         if unsynced > 0 { state.registeredUnsyncedItems = true }
@@ -179,7 +182,7 @@ public actor SyncEngine {
 
         // Tell the server what Safari has now: the imports (still owned by the
         // browsers) and the removals, which completes those deletes.
-        let response = try await upload(updated.items().filter { $0.url != ICloudTrigger.url }, data: newData, confirmDeletions: false)
+        let response = try await upload(updated.items().filter { !ICloudTrigger.isTriggerURL($0.url) }, data: newData, confirmDeletions: false)
         outcome.needsConfirmation = response.needsConfirmation
         return outcome
     }
@@ -211,10 +214,14 @@ public actor SyncEngine {
         Self.digest(data, state.pendingImports.map(\.url), state.deletedImports)
     }
 
-    private func verifyWrite(added: [String], removed: Set<String>, canonical: (String) -> String, original: Data) throws {
+    private func verifyWrite(added: [String], removed: Set<String>, legacyRemoved: Set<String> = [], canonical: (String) -> String, original: Data) throws {
         let reread = try? file.read()
         let urls = reread.flatMap { try? SafariBookmarksDocument(data: $0.data) }.map { Set($0.items().map(\.url)) }
-        guard let urls, urls.isSuperset(of: added), urls.allSatisfy({ !removed.contains(canonical($0)) }) else {
+        guard
+            let urls,
+            urls.isSuperset(of: added),
+            urls.allSatisfy({ !removed.contains(canonical($0)) && !legacyRemoved.contains($0) })
+        else {
             _ = try? file.write(original)
             throw SyncError.bookmarksWrite("Safari's bookmarks did not read back correctly after writing, so the previous version was restored.")
         }
