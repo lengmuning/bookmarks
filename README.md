@@ -165,6 +165,8 @@ macos-app/scripts/generate.sh      # 生成 Xcode 工程后可以用 Xcode 打�
 swift scripts/make-icons.swift     # 重新生成 Mac App 和两个扩展的图标
 ```
 
+发布新版本 Mac App：修改 `macos-app/project.yml` 里的 `MARKETING_VERSION`（递增 `CURRENT_PROJECT_VERSION`，可在 `macos-app/RELEASE-NOTES.md` 补充对应版本说明）并推送到 `main`，GitHub Actions（`.github/workflows/release.yml`）会自动运行测试、构建通用架构 DMG 并创建 `v<版本>` Release。在仓库 `Settings → Secrets and variables → Actions` 配置 `MACOS_CERTIFICATE_P12`（`.p12` 证书的 base64）和 `MACOS_CERTIFICATE_PASSWORD` 后会自动使用开发者证书签名，未配置时默认使用 ad-hoc 临时签名。
+
 Mac App 的 Debug 版支持 `-snapshot-settings`（加 `-paired` 显示已连接的状态，`-notices` 显示提醒，`-dark` 深色模式），会把设置窗口的每一页渲染成 PNG 保存到 App 的临时目录，用来检查排版。
 
 ## 已知限制

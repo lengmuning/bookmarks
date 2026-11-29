@@ -1,0 +1,210 @@
+name: Release Mac App
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'macos-app/**'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+    inputs:
+      replace_existing:
+        description: '覆盖更新当前版本的已有 Release 安装包（例如补充签名证书后重新打包）'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-mac-app
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish DMG
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check release version
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPLACE_EXISTING: ${{ inputs.replace_existing }}
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -nE 's/^[[:space:]]*MARKETING_VERSION:[[:space:]]*"?([^"#[:space:]]+)"?.*/\1/p' macos-app/project.yml | head -n 1)
+          if [[ -z "$VERSION" ]]; then
+            echo "Failed to read MARKETING_VERSION from macos-app/project.yml" >&2
+            exit 1
+          fi
+          TAG="v$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          PREV_TAG=$(git tag --list 'v*' --sort=-version:refname | grep -Fxv "$TAG" | head -n 1 || true)
+          echo "prev_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [[ "$EVENT_NAME" == "workflow_dispatch" && "$REPLACE_EXISTING" == "true" ]]; then
+              echo "Release $TAG exists; rebuilding and replacing assets as requested."
+              echo "should_release=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Release $TAG already exists; bump MARKETING_VERSION in macos-app/project.yml to publish a new release."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "Release $TAG does not exist yet; building and publishing."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ensure XcodeGen is installed
+        if: steps.check.outputs.should_release == 'true'
+        run: |
+          command -v xcodegen >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+
+      - name: Run BookmarksSyncCore unit tests
+        if: steps.check.outputs.should_release == 'true'
+        run: ./macos-app/scripts/test.sh
+
+      - name: Configure code signing
+        if: steps.check.outputs.should_release == 'true'
+        id: signing
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$MACOS_CERTIFICATE_P12" && -n "$MACOS_CERTIFICATE_PASSWORD" ]]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/release-signing.keychain-db"
+            KEYCHAIN_PASSWORD=$(uuidgen)
+            CERT_PATH="$RUNNER_TEMP/certificate.p12"
+
+            printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
+
+            EXISTING_KEYCHAINS=()
+            while IFS= read -r line; do
+              cleaned=$(echo "$line" | xargs | tr -d '"')
+              [[ -n "$cleaned" ]] && EXISTING_KEYCHAINS+=("$cleaned")
+            done < <(security list-keychains -d user)
+            security list-keychains -d user -s "$KEYCHAIN_PATH" ${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"}
+            rm -f "$CERT_PATH"
+
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+            echo "mode=certificate" >> "$GITHUB_OUTPUT"
+            echo "keychain_path=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
+          else
+            echo "No MACOS_CERTIFICATE_P12 secret configured; using ad-hoc signing."
+            echo "mode=adhoc" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build universal DMG
+        if: steps.check.outputs.should_release == 'true'
+        id: build
+        env:
+          SIGN_MODE: ${{ steps.signing.outputs.mode }}
+          DEVELOPMENT_TEAM_OVERRIDE: ${{ secrets.MACOS_DEVELOPMENT_TEAM }}
+          CODE_SIGN_IDENTITY_OVERRIDE: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$SIGN_MODE" == "adhoc" ]]; then
+            ADHOC_SIGN=1 ./macos-app/scripts/build-dmg.sh
+          else
+            ./macos-app/scripts/build-dmg.sh
+          fi
+          DMG="dist/Safari-Bookmarks-Sync-$VERSION.dmg"
+          test -f "$DMG"
+          SHA256=$(shasum -a 256 "$DMG" | awk '{print $1}')
+          echo "dmg=$DMG" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        if: steps.check.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.check.outputs.version }}
+          TAG: ${{ steps.check.outputs.tag }}
+          PREV_TAG: ${{ steps.check.outputs.prev_tag }}
+          SIGN_MODE: ${{ steps.signing.outputs.mode }}
+          DMG: ${{ steps.build.outputs.dmg }}
+          SHA256: ${{ steps.build.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          python3 - "$VERSION" "$SIGN_MODE" "$SHA256" "$PREV_TAG" "$NOTES_FILE" <<'PY'
+          import pathlib, re, subprocess, sys
+
+          version, sign_mode, sha256, prev_tag, out_file = sys.argv[1:6]
+          notes_path = pathlib.Path("macos-app/RELEASE-NOTES.md")
+          changes = ""
+          if notes_path.exists():
+              text = notes_path.read_text(encoding="utf-8")
+              m = re.search(
+                  rf"^##\s+v?{re.escape(version)}\s*$\n(.*?)(?=^##\s+|\Z)",
+                  text,
+                  flags=re.MULTILINE | re.DOTALL,
+              )
+              if m:
+                  changes = m.group(1).strip()
+
+          if not changes:
+              rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
+              out = subprocess.check_output(
+                  ["git", "log", rev_range, "--no-merges", "--pretty=format:- %s", "--", "macos-app/"],
+                  text=True,
+              ).strip()
+              changes = out or f"- Safari Bookmarks Sync {version} 更新。"
+
+          if sign_mode == "certificate":
+              install = (
+                  f"1. 下载下面的 `Safari-Bookmarks-Sync-{version}.dmg`，把 App 拖进“应用程序”（覆盖旧版本即可，设置和连接会保留）。\n"
+                  "2. App 用开发者证书签名，但没有经过苹果公证，第一次打开会被拦截：\n"
+                  "   - macOS 15 及以上：打开“系统设置 → 隐私与安全性”，点“仍要打开”；\n"
+                  "   - macOS 14：在 Finder 里右键点 App，选“打开”。"
+              )
+          else:
+              install = (
+                  f"1. 下载下面的 `Safari-Bookmarks-Sync-{version}.dmg`，把 App 拖进“应用程序”。\n"
+                  "2. 当前安装包由 GitHub Actions 自动构建（ad-hoc 临时签名，未经过苹果公证），首次打开若被 macOS 拦截：\n"
+                  "   - 打开“系统设置 → 隐私与安全性”，点“仍要打开”；\n"
+                  "   - 若提示“已损坏”无法打开，在终端执行 `xattr -cr \"/Applications/Safari Bookmarks Sync.app\"` 后再打开。\n"
+                  "3. 若从开发者证书签名的旧版覆盖升级，首次启动可能需要重新授权“控制 Safari”并重新选择一次 `~/Library/Safari` 文件夹。"
+              )
+
+          body = (
+              f"## Safari Bookmarks Sync {version}（Mac App）\n\n"
+              f"**更新内容**\n{changes}\n\n"
+              f"**安装**\n{install}\n\n"
+              "要求 macOS 14 或更新版本，支持 Apple 芯片和 Intel。\n\n"
+              f"SHA-256：`{sha256}`\n"
+          )
+          pathlib.Path(out_file).write_text(body, encoding="utf-8")
+          PY
+
+          TITLE="Safari Bookmarks Sync $VERSION"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG" --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" "$DMG" \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              --latest
+          fi
+
+      - name: Clean up signing keychain
+        if: always() && steps.signing.outputs.keychain_path != ''
+        run: security delete-keychain "${{ steps.signing.outputs.keychain_path }}" || true
